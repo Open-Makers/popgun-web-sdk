@@ -19,7 +19,7 @@ use crate::genre::{
 #[cfg(not(target_arch = "wasm32"))]
 use crate::session::resolve_server_addr;
 use crate::session::{ChannelKind, DEFAULT_RULES_NAME, NetStatsSnapshot, Session, axis_to_i8};
-use protocol::Control;
+use protocol::{Control, MapFile};
 
 const MAX_LOCAL_BOTS: usize = 24;
 const MAX_DT_SECS: f64 = 0.25;
@@ -825,6 +825,10 @@ impl PopgunClient {
 
     pub fn map_epoch(&self) -> u16 {
         self.session.as_ref().map_or(0, |s| s.map_epoch)
+    }
+
+    pub fn map_file(&self) -> Option<&MapFile> {
+        self.session.as_ref().and_then(|s| s.map_file.as_ref())
     }
 
     pub fn entities(&self) -> &[DecodedEntity] {

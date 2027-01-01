@@ -46,6 +46,23 @@ fn write_utf8_buf(text: &str, buf: *mut u8, cap: u32) -> u32 {
     len as u32
 }
 
+fn write_utf8_buf_exact(text: &str, buf: *mut u8, cap: u32) -> u32 {
+    if buf.is_null() || (cap as usize) <= text.len() {
+        return 0;
+    }
+    write_utf8_buf(text, buf, cap)
+}
+
+fn format_sha256_hex(digest: &[u8; 32]) -> [u8; 64] {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = [0u8; 64];
+    for (i, &b) in digest.iter().enumerate() {
+        out[i * 2] = HEX[(b >> 4) as usize];
+        out[i * 2 + 1] = HEX[(b & 0x0f) as usize];
+    }
+    out
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn popgun_abi_version() -> u32 {
     POPGUN_ABI_VERSION
@@ -434,6 +451,86 @@ pub unsafe extern "C" fn popgun_client_get_map_epoch(client: *const PopgunClient
         return 0;
     }
     catch_unwind(AssertUnwindSafe(|| unsafe { &*client }.map_epoch())).unwrap_or(0)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn popgun_client_get_map_file_url(
+    client: *const PopgunClient,
+    buf: *mut u8,
+    cap: u32,
+) -> u32 {
+    if client.is_null() {
+        return 0;
+    }
+    catch_unwind(AssertUnwindSafe(|| {
+        let Some(mf) = unsafe { &*client }.map_file() else {
+            return 0;
+        };
+        write_utf8_buf_exact(&mf.url, buf, cap)
+    }))
+    .unwrap_or(0)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn popgun_client_get_map_file_sha256(
+    client: *const PopgunClient,
+    buf: *mut u8,
+    cap: u32,
+) -> u32 {
+    if client.is_null() || buf.is_null() || cap < 65 {
+        return 0;
+    }
+    catch_unwind(AssertUnwindSafe(|| {
+        let Some(mf) = unsafe { &*client }.map_file() else {
+            return 0;
+        };
+        let hex = format_sha256_hex(&mf.sha256);
+        unsafe {
+            ptr::copy_nonoverlapping(hex.as_ptr(), buf, 64);
+            *buf.add(64) = 0;
+        }
+        64
+    }))
+    .unwrap_or(0)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn popgun_client_get_map_file_size(client: *const PopgunClient) -> u32 {
+    if client.is_null() {
+        return 0;
+    }
+    catch_unwind(AssertUnwindSafe(|| {
+        unsafe { &*client }.map_file().map_or(0, |mf| mf.size)
+    }))
+    .unwrap_or(0)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn popgun_client_verify_map_file(
+    client: *const PopgunClient,
+    ptr: *const u8,
+    len: u32,
+) -> u8 {
+    if client.is_null() || (ptr.is_null() && len > 0) {
+        return 4;
+    }
+    catch_unwind(AssertUnwindSafe(|| {
+        let Some(mf) = unsafe { &*client }.map_file() else {
+            return 1;
+        };
+        let bytes = if len == 0 {
+            &[]
+        } else {
+            unsafe { std::slice::from_raw_parts(ptr, len as usize) }
+        };
+        match mf.verify(bytes) {
+            Ok(()) => 0,
+            Err(protocol::MapFileError::SizeMismatch) => 2,
+            Err(protocol::MapFileError::HashMismatch) => 3,
+            Err(_) => 4,
+        }
+    }))
+    .unwrap_or(4)
 }
 
 #[unsafe(no_mangle)]
@@ -1229,6 +1326,172 @@ mod pump_tests {
                 1
             );
             popgun_client_poll(client, 0.016);
+
+            popgun_client_destroy(client);
+        }
+    }
+
+    #[test]
+    fn pump_map_file_getters_verify_and_clear_on_welcome_or_map_change() {
+        unsafe {
+            let client = popgun_client_create();
+            assert_eq!(ffi_connect_pump(client), 1);
+            popgun_client_poll(client, 0.016);
+            let _ = pop_all_packets(client);
+
+            // No map file yet.
+            let mut url_buf = [0u8; 128];
+            let mut sha_buf = [0u8; 65];
+            assert_eq!(
+                popgun_client_get_map_file_url(client, url_buf.as_mut_ptr(), url_buf.len() as u32),
+                0
+            );
+            assert_eq!(
+                popgun_client_get_map_file_sha256(
+                    client,
+                    sha_buf.as_mut_ptr(),
+                    sha_buf.len() as u32
+                ),
+                0
+            );
+            assert_eq!(popgun_client_get_map_file_size(client), 0);
+            assert_eq!(popgun_client_verify_map_file(client, ptr::null(), 0), 1);
+            assert_eq!(
+                popgun_client_verify_map_file(ptr::null(), ptr::null(), 0),
+                4
+            );
+            assert_eq!(popgun_client_verify_map_file(client, ptr::null(), 4), 4);
+
+            // Receive Welcome + valid MapFile.
+            let payload = b"pgmap-test-bytes-1234";
+            let url = "https://cdn.example.com/maps/blacktide.pgmap";
+            let mf = protocol::MapFile::new(url.to_owned(), payload).expect("valid map file");
+            let expected_hex: String = mf.sha256.iter().map(|b| format!("{b:02x}")).collect();
+
+            let welcome = protocol::encode(&Control::Welcome(Welcome {
+                player_id: 1,
+                server_tick: 1,
+                tick_hz: 30,
+                map_name: "blacktide".to_owned(),
+                map_hash: 42,
+                map_epoch: 1,
+            }));
+            let map_file_pkt = protocol::encode(&Control::MapFile(mf));
+            assert_eq!(
+                ffi_push_packet(client, 0, welcome.as_ptr(), welcome.len() as u32),
+                1
+            );
+            assert_eq!(
+                ffi_push_packet(client, 0, map_file_pkt.as_ptr(), map_file_pkt.len() as u32),
+                1
+            );
+            popgun_client_poll(client, 0.016);
+
+            // Too-small buffers return 0 without truncating.
+            assert_eq!(
+                popgun_client_get_map_file_url(client, url_buf.as_mut_ptr(), url.len() as u32),
+                0
+            );
+            assert_eq!(
+                popgun_client_get_map_file_sha256(client, sha_buf.as_mut_ptr(), 64),
+                0
+            );
+
+            // Exact-fit buffers succeed and are NUL-terminated.
+            let url_len = popgun_client_get_map_file_url(
+                client,
+                url_buf.as_mut_ptr(),
+                (url.len() + 1) as u32,
+            );
+            assert_eq!(url_len as usize, url.len());
+            assert_eq!(url_buf[url.len()], 0);
+            assert_eq!(&url_buf[..url.len()], url.as_bytes());
+
+            let sha_len = popgun_client_get_map_file_sha256(client, sha_buf.as_mut_ptr(), 65);
+            assert_eq!(sha_len, 64);
+            assert_eq!(sha_buf[64], 0);
+            assert_eq!(&sha_buf[..64], expected_hex.as_bytes());
+            assert_eq!(
+                popgun_client_get_map_file_size(client),
+                payload.len() as u32
+            );
+
+            // Verify return codes: 0 ok, 2 size mismatch (incl. null+len 0), 3 hash mismatch, 4 bad arg.
+            assert_eq!(
+                popgun_client_verify_map_file(client, payload.as_ptr(), payload.len() as u32),
+                0
+            );
+            assert_eq!(popgun_client_verify_map_file(client, ptr::null(), 0), 2);
+            assert_eq!(
+                popgun_client_verify_map_file(client, payload.as_ptr(), (payload.len() - 1) as u32),
+                2
+            );
+            let mut wrong = payload.to_vec();
+            wrong[0] ^= 0xFF;
+            assert_eq!(
+                popgun_client_verify_map_file(client, wrong.as_ptr(), wrong.len() as u32),
+                3
+            );
+            assert_eq!(popgun_client_verify_map_file(client, ptr::null(), 1), 4);
+
+            // Invalid MapFile (non-loopback http://) is ignored / clears stored map file.
+            let bad_mf = protocol::encode(&Control::MapFile(protocol::MapFile {
+                url: "http://example.com/x".to_owned(),
+                sha256: [0x11; 32],
+                size: 16,
+            }));
+            assert_eq!(
+                ffi_push_packet(client, 0, bad_mf.as_ptr(), bad_mf.len() as u32),
+                1
+            );
+            popgun_client_poll(client, 0.016);
+            assert_eq!(popgun_client_get_map_file_size(client), 0);
+            assert_eq!(
+                popgun_client_verify_map_file(client, payload.as_ptr(), payload.len() as u32),
+                1
+            );
+
+            // Re-populate then verify MapChange clears it.
+            assert_eq!(
+                ffi_push_packet(client, 0, map_file_pkt.as_ptr(), map_file_pkt.len() as u32),
+                1
+            );
+            popgun_client_poll(client, 0.016);
+            assert_eq!(
+                popgun_client_get_map_file_size(client),
+                payload.len() as u32
+            );
+
+            let map_change = protocol::encode(&Control::MapChange {
+                map_name: "orbital".to_owned(),
+                map_hash: 0,
+                map_epoch: 2,
+                start_tick: 10,
+            });
+            assert_eq!(
+                ffi_push_packet(client, 0, map_change.as_ptr(), map_change.len() as u32),
+                1
+            );
+            popgun_client_poll(client, 0.016);
+            assert_eq!(popgun_client_get_map_file_size(client), 0);
+
+            // Re-populate then verify Welcome clears it.
+            assert_eq!(
+                ffi_push_packet(client, 0, map_file_pkt.as_ptr(), map_file_pkt.len() as u32),
+                1
+            );
+            popgun_client_poll(client, 0.016);
+            assert_eq!(
+                popgun_client_get_map_file_size(client),
+                payload.len() as u32
+            );
+
+            assert_eq!(
+                ffi_push_packet(client, 0, welcome.as_ptr(), welcome.len() as u32),
+                1
+            );
+            popgun_client_poll(client, 0.016);
+            assert_eq!(popgun_client_get_map_file_size(client), 0);
 
             popgun_client_destroy(client);
         }

@@ -10,7 +10,7 @@ use crate::abi::PopgunMobaHud;
 use crate::genre::{BasicInput, FpsControlInput, GenreCodec, InputBuffer, lookup_genre};
 #[cfg(not(target_arch = "wasm32"))]
 use net::{Channel, DEV_PRIVATE_KEY, DEV_PROTOCOL_ID, LinkStats, NetClient};
-use protocol::{CORE_VERSION, Control, FullSnapshot, Hello, Tick};
+use protocol::{CORE_VERSION, Control, FullSnapshot, Hello, MapFile, Tick};
 
 pub(crate) const DEFAULT_RULES_NAME: &str = "space";
 #[cfg(not(target_arch = "wasm32"))]
@@ -460,6 +460,7 @@ pub(crate) struct Session {
     pub(crate) map_name: String,
     pub(crate) map_hash: u64,
     pub(crate) map_epoch: u16,
+    pub(crate) map_file: Option<MapFile>,
     recent_inputs: Box<dyn InputBuffer>,
     pub(crate) latest_moba_hud: Option<PopgunMobaHud>,
     pub(crate) send_accumulator: f64,
@@ -498,6 +499,7 @@ impl Session {
             map_name: String::new(),
             map_hash: 0,
             map_epoch: 0,
+            map_file: None,
             recent_inputs: codec.make_input_buffer(),
             latest_moba_hud: None,
             send_accumulator: 0.0,
@@ -528,6 +530,7 @@ impl Session {
             map_name: String::new(),
             map_hash: 0,
             map_epoch: 0,
+            map_file: None,
             recent_inputs: codec.make_input_buffer(),
             latest_moba_hud: None,
             send_accumulator: 0.0,
@@ -640,6 +643,7 @@ impl Session {
                     self.map_name = w.map_name;
                     self.map_hash = w.map_hash;
                     self.map_epoch = w.map_epoch;
+                    self.map_file = None;
                 }
                 Ok(Control::MapChange {
                     map_name,
@@ -650,8 +654,12 @@ impl Session {
                     self.map_name = map_name;
                     self.map_hash = map_hash;
                     self.map_epoch = map_epoch;
+                    self.map_file = None;
                     self.tick = start_tick;
                     self.last_snapshot_tick = 0;
+                }
+                Ok(Control::MapFile(f)) => {
+                    self.map_file = f.validate().is_ok().then_some(f);
                 }
                 Ok(Control::Pong { client_time, .. }) => {
                     if let Some(pump) = self.net.pump_mut() {
