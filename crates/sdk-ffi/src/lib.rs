@@ -547,9 +547,8 @@ pub unsafe extern "C" fn popgun_client_get_entities(
         let own_id = c.player_id();
         let src = c.entities();
         let count = src.len().min(max_count as usize);
-        // The client does not expose its codec; only the carriers map (always `space`) needs the check.
         #[cfg(feature = "genre-space")]
-        let space_codec = rules_space::carriers::is_carriers_map(c.map_name(), c.map_hash())
+        let space_codec = (c.rules_name() == "space")
             .then(|| genre::lookup_genre("space").ok())
             .flatten();
         #[cfg(feature = "genre-space")]
@@ -655,15 +654,145 @@ pub unsafe extern "C" fn popgun_client_get_moba_hud(
     .unwrap_or(0)
 }
 
+/// Reads a numeric or boolean value from the server's `Control::GameConfig` TOML by dotted path
+/// (e.g. `"assault.torpedo.max_ammo"`).
+///
+/// Integers are converted to `f64`, booleans to `1.0`/`0.0`, floats returned as-is.
+/// Return codes:
+/// - `0`: ok (`*out` written)
+/// - `1`: no game config received yet
+/// - `2`: key missing (or an intermediate segment is not a table)
+/// - `3`: wrong value type (string, array, table, or datetime)
+/// - `4`: bad argument (null `client`/`key`/`out`, or `key` is not valid UTF-8)
+///
+/// On any non-zero return code `*out` is left untouched.
+///
+/// # Safety
+/// `client` must be null or a valid `PopgunClient` pointer; `key` must be null or a
+/// NUL-terminated string; `out` must be null or valid for writing one `f64`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn popgun_client_get_config_f64(
+    client: *const PopgunClient,
+    key: *const c_char,
+    out: *mut f64,
+) -> u8 {
+    if client.is_null() || key.is_null() || out.is_null() {
+        return 4;
+    }
+    catch_unwind(AssertUnwindSafe(|| {
+        let Ok(key_str) = unsafe { CStr::from_ptr(key) }.to_str() else {
+            return 4;
+        };
+        let Some(cfg) = unsafe { &*client }.game_config() else {
+            return 1;
+        };
+        match session::lookup_config_f64(cfg, key_str) {
+            Ok(v) => {
+                unsafe {
+                    out.write(v);
+                }
+                0
+            }
+            Err(code) => code,
+        }
+    }))
+    .unwrap_or(4)
+}
+
+/// Reads the latest server-authoritative space ammo counts (`missiles`, `torpedoes`) received via
+/// `Control::RulesData` for the owning player.
+///
+/// Return codes:
+/// - `0`: ok (`*out_missiles` and `*out_torpedoes` written)
+/// - `1`: no ammo update received yet
+/// - `4`: bad argument (null `client`, `out_missiles`, or `out_torpedoes`)
+///
+/// On any non-zero return code the output pointers are left untouched.
+///
+/// # Safety
+/// `client` must be null or a valid `PopgunClient` pointer; `out_missiles` and `out_torpedoes`
+/// must each be null or valid for writing one `u8`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn popgun_client_get_space_ammo(
+    client: *const PopgunClient,
+    out_missiles: *mut u8,
+    out_torpedoes: *mut u8,
+) -> u8 {
+    if client.is_null() || out_missiles.is_null() || out_torpedoes.is_null() {
+        return 4;
+    }
+    catch_unwind(AssertUnwindSafe(|| {
+        let Some((missiles, torpedoes)) = unsafe { &*client }.space_ammo() else {
+            return 1;
+        };
+        unsafe {
+            out_missiles.write(missiles);
+            out_torpedoes.write(torpedoes);
+        }
+        0
+    }))
+    .unwrap_or(4)
+}
+
+/// Parses, validates, and stores the active map file bytes on `client` using the codec for the
+/// client's configured genre (`rules_name`).
+///
+/// Bots-only clients must also call this with the downloaded map bytes so local bots can step.
+///
+/// Return codes:
+/// - `0`: ok (map stored on `client`)
+/// - `1`: parse/validate error, or the client's genre has no map codec
+/// - `2`: content hash mismatch against the welcomed session's `map_hash` (map not stored)
+/// - `4`: bad argument (null `client`, or null `ptr` with `len > 0`) or panic
+///
+/// # Safety
+/// `client` must be null or a valid `PopgunClient` pointer; `ptr` must be valid for reading `len`
+/// bytes when `len > 0`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn popgun_client_set_map_bytes(
+    client: *mut PopgunClient,
+    ptr: *const u8,
+    len: u32,
+) -> u8 {
+    if client.is_null() || (len > 0 && ptr.is_null()) {
+        return 4;
+    }
+    catch_unwind(AssertUnwindSafe(|| {
+        let bytes = if len == 0 {
+            &[]
+        } else {
+            unsafe { std::slice::from_raw_parts(ptr, len as usize) }
+        };
+        unsafe { &mut *client }.set_map_bytes(bytes)
+    }))
+    .unwrap_or(4)
+}
+
+/// Copies up to `max_count` map obstacles from `client`'s loaded Space map into `out_buf`.
+///
+/// Pass `out_buf = NULL` or `max_count = 0` to query the total obstacle count.
+/// Returns `u32::MAX` (`0xFFFFFFFF`) when `client` is null, no Space map is loaded on `client`,
+/// on panic, or without `genre-space`.
+///
+/// # Safety
+/// `client` must be null or a valid `PopgunClient` pointer; `out_buf` must be null or valid for
+/// writing `max_count` `PopgunObstacle` entries.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn popgun_space_obstacles(
+    client: *const PopgunClient,
     out_buf: *mut PopgunObstacle,
     max_count: u32,
 ) -> u32 {
     #[cfg(feature = "genre-space")]
     {
+        if client.is_null() {
+            return u32::MAX;
+        }
         catch_unwind(AssertUnwindSafe(|| {
-            let obstacles = rules_space::default_arena_obstacles();
+            let Some(map) = unsafe { &*client }.space_map() else {
+                return u32::MAX;
+            };
+            let obstacles = map.obstacles();
             if out_buf.is_null() || max_count == 0 {
                 return obstacles.len() as u32;
             }
@@ -682,50 +811,70 @@ pub unsafe extern "C" fn popgun_space_obstacles(
             }
             count as u32
         }))
-        .unwrap_or(0)
+        .unwrap_or(u32::MAX)
     }
     #[cfg(not(feature = "genre-space"))]
     {
-        let _ = (out_buf, max_count);
-        0
+        let _ = (client, out_buf, max_count);
+        u32::MAX
     }
 }
 
-/// Returns 1 if a ship of `team` at `(x, y, z)` (server metres) can request carrier docking
-/// (inside own hangar footprint, or within the exterior bay mouth cone with clear hull and
-/// asteroid line of approach); returns 0 otherwise, on non-finite input, panic, or without
-/// `genre-space`.
+/// Returns 1 if a ship of `team` at `(x, y, z)` (server metres) can request carrier docking on
+/// `client`'s loaded Space map (inside own hangar footprint, or within the exterior bay mouth cone
+/// with clear hull and asteroid line of approach); returns 0 otherwise, on non-finite input, or
+/// panic; returns `POPGUN_SPACE_NO_MAP` (2) when `client` is null, no Space map is loaded on
+/// `client`, or without `genre-space`. Callers must test `== 1` for success.
+///
+/// # Safety
+/// `client` must be null or a valid `PopgunClient` pointer.
 #[cfg(not(target_arch = "wasm32"))]
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn popgun_space_can_request_dock(team: u8, x: f32, y: f32, z: f32) -> u8 {
+pub unsafe extern "C" fn popgun_space_can_request_dock(
+    client: *const PopgunClient,
+    team: u8,
+    x: f32,
+    y: f32,
+    z: f32,
+) -> u8 {
     #[cfg(feature = "genre-space")]
     {
         if ![x, y, z].iter().all(|c| c.is_finite()) {
             return 0;
         }
+        if client.is_null() {
+            return POPGUN_SPACE_NO_MAP;
+        }
         catch_unwind(AssertUnwindSafe(|| {
-            u8::from(rules_space::can_request_dock(team, [x, y, z].into()))
+            let Some(map) = unsafe { &*client }.space_map() else {
+                return POPGUN_SPACE_NO_MAP;
+            };
+            u8::from(map.can_request_dock(team, [x, y, z].into()))
         }))
         .unwrap_or(0)
     }
     #[cfg(not(feature = "genre-space"))]
     {
-        let _ = (team, x, y, z);
-        0
+        let _ = (client, team, x, y, z);
+        POPGUN_SPACE_NO_MAP
     }
 }
 
-/// Resolves one ship step `from -> to` (server metres) against the carrier hulls with the same
-/// routine as the authoritative server step. Stateless: touches no client or world state.
+/// Resolves one ship step `from -> to` (server metres) against the carrier hulls of `client`'s
+/// loaded Space map with the same routine as the authoritative server step.
 ///
 /// Returns 1 on contact and writes the pushed-out position and the unit hull normal (server
-/// axes); returns 0 on a free step, null/non-finite input, panic, or without `genre-space`.
+/// axes); returns 0 on a free step, null output pointers, non-finite input, or panic; returns
+/// `POPGUN_SPACE_NO_MAP` (2) when `client` is null, no Space map is loaded on `client`, or without
+/// `genre-space`. Callers must test `== 1` for contact.
 ///
 /// # Safety
-/// `out_pos_xyz` and `out_normal_xyz` must each be null or valid for writing 3 `f32`.
+/// `client` must be null or a valid `PopgunClient` pointer; `out_pos_xyz` and `out_normal_xyz`
+/// must each be null or valid for writing 3 `f32`.
 #[cfg(not(target_arch = "wasm32"))]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn popgun_space_carrier_contact(
+    client: *const PopgunClient,
     from_x: f32,
     from_y: f32,
     from_z: f32,
@@ -744,10 +893,16 @@ pub unsafe extern "C" fn popgun_space_carrier_contact(
         {
             return 0;
         }
+        if client.is_null() {
+            return POPGUN_SPACE_NO_MAP;
+        }
         catch_unwind(AssertUnwindSafe(|| {
+            let Some(map) = unsafe { &*client }.space_map() else {
+                return POPGUN_SPACE_NO_MAP;
+            };
             let from: [f32; 3] = [from_x, from_y, from_z];
             let to: [f32; 3] = [to_x, to_y, to_z];
-            let Some(hit) = rules_space::resolve_carrier_contact(
+            let Some(hit) = map.resolve_carrier_contact(
                 from.into(),
                 to.into(),
                 rules_space::DEFAULT_SHIP_RADIUS,
@@ -769,6 +924,7 @@ pub unsafe extern "C" fn popgun_space_carrier_contact(
     #[cfg(not(feature = "genre-space"))]
     {
         let _ = (
+            client,
             from_x,
             from_y,
             from_z,
@@ -778,22 +934,25 @@ pub unsafe extern "C" fn popgun_space_carrier_contact(
             out_pos_xyz,
             out_normal_xyz,
         );
-        0
+        POPGUN_SPACE_NO_MAP
     }
 }
 
-/// Stateless ray `from -> to` (server metres) against the carrier hulls.
+/// Raycast `from -> to` (server metres) against the carrier hulls of `client`'s loaded Space map.
 ///
 /// Returns 1 on a hit and writes the hit point and unit hull normal (3 `f32` each, server axes)
-/// and the hit hull's team (`1` Aurora, `2` Bastion); returns 0 on a miss, any null pointer,
-/// non-finite input, panic, or without `genre-space`.
+/// and the hit hull's team (`1` Aurora, `2` Bastion); returns 0 on a miss, null input/output
+/// pointers, non-finite input, or panic; returns `POPGUN_SPACE_NO_MAP` (2) when `client` is null,
+/// no Space map is loaded on `client`, or without `genre-space`. Callers must test `== 1` for a hit.
 ///
 /// # Safety
-/// Each pointer must be null or valid for reading (`from_xyz`, `to_xyz`: 3 `f32`) or writing
-/// (`out_hit_xyz`, `out_normal_xyz`: 3 `f32`; `out_team`: 1 `u8`).
+/// `client` must be null or a valid `PopgunClient` pointer; each other pointer must be null or
+/// valid for reading (`from_xyz`, `to_xyz`: 3 `f32`) or writing (`out_hit_xyz`, `out_normal_xyz`:
+/// 3 `f32`; `out_team`: 1 `u8`).
 #[cfg(not(target_arch = "wasm32"))]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn popgun_space_carrier_raycast(
+    client: *const PopgunClient,
     from_xyz: *const f32,
     to_xyz: *const f32,
     out_hit_xyz: *mut f32,
@@ -810,7 +969,13 @@ pub unsafe extern "C" fn popgun_space_carrier_raycast(
         {
             return 0;
         }
+        if client.is_null() {
+            return POPGUN_SPACE_NO_MAP;
+        }
         catch_unwind(AssertUnwindSafe(|| {
+            let Some(map) = unsafe { &*client }.space_map() else {
+                return POPGUN_SPACE_NO_MAP;
+            };
             let (from, to) = unsafe {
                 (
                     from_xyz.cast::<[f32; 3]>().read_unaligned(),
@@ -820,14 +985,11 @@ pub unsafe extern "C" fn popgun_space_carrier_raycast(
             if !from.iter().chain(&to).all(|c| c.is_finite()) {
                 return 0;
             }
-            let Some(contact) = rules_space::carriers::raycast_hulls(from, to) else {
+            let Some(contact) = map.raycast_hulls(from, to) else {
                 return 0;
             };
             let hit: [f32; 3] = std::array::from_fn(|i| from[i] + (to[i] - from[i]) * contact.t);
-            let team = match contact.hull {
-                rules_space::carriers::Hull::Aurora => rules_space::TEAM_AURORA,
-                rules_space::carriers::Hull::Bastion => rules_space::TEAM_BASTION,
-            };
+            let team = map.team_of_hull(contact.hull);
             unsafe {
                 out_hit_xyz.cast::<[f32; 3]>().write_unaligned(hit);
                 out_normal_xyz
@@ -841,21 +1003,31 @@ pub unsafe extern "C" fn popgun_space_carrier_raycast(
     }
     #[cfg(not(feature = "genre-space"))]
     {
-        let _ = (from_xyz, to_xyz, out_hit_xyz, out_normal_xyz, out_team);
-        0
+        let _ = (
+            client,
+            from_xyz,
+            to_xyz,
+            out_hit_xyz,
+            out_normal_xyz,
+            out_team,
+        );
+        POPGUN_SPACE_NO_MAP
     }
 }
 
 /// Returns 1 when `(x, y, z)` (server axes, metres) is within 10 m of an outer carrier subsystem
-/// anchor on either hull and writes its unit mount normal (3 `f32`, server axes) to
-/// `out_normal_xyz`; returns 0 on a miss, null pointer, non-finite input, panic, or without
-/// `genre-space`.
+/// anchor on either hull of `client`'s loaded Space map and writes its unit mount normal (3 `f32`,
+/// server axes) to `out_normal_xyz`; returns 0 on a miss, null `out_normal_xyz`, non-finite input,
+/// or panic; returns `POPGUN_SPACE_NO_MAP` (2) when `client` is null, no Space map is loaded on
+/// `client`, or without `genre-space`. Callers must test `== 1` for a hit.
 ///
 /// # Safety
-/// `out_normal_xyz` must be null or valid for writing 3 `f32`.
+/// `client` must be null or a valid `PopgunClient` pointer; `out_normal_xyz` must be null or valid
+/// for writing 3 `f32`.
 #[cfg(not(target_arch = "wasm32"))]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn popgun_space_subsystem_mount_normal(
+    client: *const PopgunClient,
     x: f32,
     y: f32,
     z: f32,
@@ -866,11 +1038,17 @@ pub unsafe extern "C" fn popgun_space_subsystem_mount_normal(
         if out_normal_xyz.is_null() {
             return 0;
         }
+        if client.is_null() {
+            return POPGUN_SPACE_NO_MAP;
+        }
         catch_unwind(AssertUnwindSafe(|| {
             if !x.is_finite() || !y.is_finite() || !z.is_finite() {
                 return 0;
             }
-            let Some(normal) = rules_space::carriers::outer_mount_normal([x, y, z].into()) else {
+            let Some(map) = unsafe { &*client }.space_map() else {
+                return POPGUN_SPACE_NO_MAP;
+            };
+            let Some(normal) = map.outer_mount_normal([x, y, z].into()) else {
                 return 0;
             };
             unsafe {
@@ -884,8 +1062,155 @@ pub unsafe extern "C" fn popgun_space_subsystem_mount_normal(
     }
     #[cfg(not(feature = "genre-space"))]
     {
-        let _ = (x, y, z, out_normal_xyz);
-        0
+        let _ = (client, x, y, z, out_normal_xyz);
+        POPGUN_SPACE_NO_MAP
+    }
+}
+
+/// Writes the carrier hull origin (`out_origin_xyz`, 3 `f32` in server metres/axes) and yaw angle
+/// (`out_yaw_rad`, radians in the horizontal plane where `0` faces server `-Z` / UE `+X` and
+/// positive rotates toward server `+X` / UE `+Y` around server `+Y`, matching UE `FRotator(0, deg, 0)`)
+/// for `team` (`1` Aurora, `2` Bastion) from `client`'s loaded Space map.
+///
+/// Returns 1 on success; returns 0 on bad team, null output pointer, or panic; returns
+/// `POPGUN_SPACE_NO_MAP` (2) when `client` is null, no Space map is loaded on `client`, or without
+/// `genre-space`. Callers must test `== 1` for success.
+///
+/// # Safety
+/// `client` must be null or a valid `PopgunClient` pointer; `out_origin_xyz` must be null or valid
+/// for writing 3 `f32`; `out_yaw_rad` must be null or valid for writing 1 `f32`.
+#[cfg(not(target_arch = "wasm32"))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn popgun_space_carrier_pose(
+    client: *const PopgunClient,
+    team: u8,
+    out_origin_xyz: *mut f32,
+    out_yaw_rad: *mut f32,
+) -> u8 {
+    #[cfg(feature = "genre-space")]
+    {
+        if out_origin_xyz.is_null() || out_yaw_rad.is_null() {
+            return 0;
+        }
+        if client.is_null() {
+            return POPGUN_SPACE_NO_MAP;
+        }
+        catch_unwind(AssertUnwindSafe(|| {
+            let Some(map) = unsafe { &*client }.space_map() else {
+                return POPGUN_SPACE_NO_MAP;
+            };
+            let hull = match team {
+                rules_space::TEAM_AURORA => rules_space::carriers::Hull::Aurora,
+                rules_space::TEAM_BASTION => rules_space::carriers::Hull::Bastion,
+                _ => return 0,
+            };
+            let origin: [f32; 3] = map.carrier_origin(hull).into();
+            let yaw = map.carrier_yaw_rad(hull);
+            unsafe {
+                out_origin_xyz.cast::<[f32; 3]>().write_unaligned(origin);
+                out_yaw_rad.write_unaligned(yaw);
+            }
+            1
+        }))
+        .unwrap_or(0)
+    }
+    #[cfg(not(feature = "genre-space"))]
+    {
+        let _ = (client, team, out_origin_xyz, out_yaw_rad);
+        POPGUN_SPACE_NO_MAP
+    }
+}
+
+/// Returns 1 if `(x, y, z)` (server metres) is within `assault.resupply_range` (from `client`'s
+/// received `[game]` config) of `team`'s carrier rearm point on `client`'s loaded Space map;
+/// returns 0 if outside, on bad team, non-finite input, or panic; returns `POPGUN_SPACE_NO_MAP`
+/// (2) when `client` is null, no Space map is loaded on `client`, when `[game]` config (or its
+/// `assault.resupply_range` key) has not been received, or without `genre-space`. Callers must
+/// test `== 1` for inside.
+///
+/// # Safety
+/// `client` must be null or a valid `PopgunClient` pointer.
+#[cfg(not(target_arch = "wasm32"))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn popgun_space_is_in_resupply_zone(
+    client: *const PopgunClient,
+    team: u8,
+    x: f32,
+    y: f32,
+    z: f32,
+) -> u8 {
+    #[cfg(feature = "genre-space")]
+    {
+        if ![x, y, z].iter().all(|c| c.is_finite()) {
+            return 0;
+        }
+        if client.is_null() {
+            return POPGUN_SPACE_NO_MAP;
+        }
+        catch_unwind(AssertUnwindSafe(|| {
+            let c = unsafe { &*client };
+            let Some(map) = c.space_map() else {
+                return POPGUN_SPACE_NO_MAP;
+            };
+            let Some(range) = c
+                .game_config()
+                .and_then(|cfg| session::lookup_config_f64(cfg, "assault.resupply_range").ok())
+                .map(|v| v as f32)
+                .filter(|v| v.is_finite() && *v >= 0.0)
+            else {
+                return POPGUN_SPACE_NO_MAP;
+            };
+            if team != rules_space::TEAM_AURORA && team != rules_space::TEAM_BASTION {
+                return 0;
+            }
+            u8::from(map.is_in_team_resupply_zone(team, [x, y, z].into(), range))
+        }))
+        .unwrap_or(0)
+    }
+    #[cfg(not(feature = "genre-space"))]
+    {
+        let _ = (client, team, x, y, z);
+        POPGUN_SPACE_NO_MAP
+    }
+}
+
+/// Writes the arena radius in server metres from `client`'s loaded Space map into `out_m`.
+/// Returns 1 on success, 0 on null `out_m` or panic, or `POPGUN_SPACE_NO_MAP` (2) when `client`
+/// is null, no Space map is loaded on `client`, or without `genre-space`. Callers must test `== 1`
+/// for success.
+///
+/// # Safety
+/// `client` must be null or a valid `PopgunClient` pointer; `out_m` must be null or valid for
+/// writing 1 `f32`.
+#[cfg(not(target_arch = "wasm32"))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn popgun_space_arena_radius(
+    client: *const PopgunClient,
+    out_m: *mut f32,
+) -> u8 {
+    #[cfg(feature = "genre-space")]
+    {
+        if out_m.is_null() {
+            return 0;
+        }
+        if client.is_null() {
+            return POPGUN_SPACE_NO_MAP;
+        }
+        catch_unwind(AssertUnwindSafe(|| {
+            let Some(map) = unsafe { &*client }.space_map() else {
+                return POPGUN_SPACE_NO_MAP;
+            };
+            unsafe {
+                out_m.write_unaligned(map.arena_radius());
+            }
+            1
+        }))
+        .unwrap_or(0)
+    }
+    #[cfg(not(feature = "genre-space"))]
+    {
+        let _ = (client, out_m);
+        POPGUN_SPACE_NO_MAP
     }
 }
 
@@ -1492,6 +1817,270 @@ mod pump_tests {
             );
             popgun_client_poll(client, 0.016);
             assert_eq!(popgun_client_get_map_file_size(client), 0);
+
+            popgun_client_destroy(client);
+        }
+    }
+
+    #[test]
+    fn pump_game_config_getter_codes_and_lifecycle() {
+        unsafe {
+            let client = popgun_client_create();
+            assert_eq!(ffi_connect_pump(client), 1);
+            popgun_client_poll(client, 0.016);
+            let _ = pop_all_packets(client);
+
+            let key_speed = CString::new("max_speed").expect("cstr");
+            let key_int = CString::new("assault.torpedo.max_ammo").expect("cstr");
+            let key_bool_t = CString::new("enabled").expect("cstr");
+            let key_bool_f = CString::new("disabled").expect("cstr");
+            let key_missing = CString::new("assault.torpedo.nope").expect("cstr");
+            let key_non_table = CString::new("max_speed.sub").expect("cstr");
+            let key_str = CString::new("label").expect("cstr");
+            let key_arr = CString::new("items").expect("cstr");
+            let key_tbl = CString::new("assault").expect("cstr");
+            let bad_utf8: [u8; 3] = [0xFF, 0xFE, 0x00];
+
+            // Bad arguments (4) leave *out untouched.
+            let mut out = 42.5_f64;
+            assert_eq!(
+                popgun_client_get_config_f64(ptr::null(), key_speed.as_ptr(), &raw mut out),
+                4
+            );
+            assert_eq!(
+                popgun_client_get_config_f64(client, ptr::null(), &raw mut out),
+                4
+            );
+            assert_eq!(
+                popgun_client_get_config_f64(client, key_speed.as_ptr(), ptr::null_mut()),
+                4
+            );
+            assert_eq!(
+                popgun_client_get_config_f64(client, bad_utf8.as_ptr().cast(), &raw mut out),
+                4
+            );
+            assert_eq!(out, 42.5);
+
+            // No config yet (1) leaves *out untouched.
+            assert_eq!(
+                popgun_client_get_config_f64(client, key_speed.as_ptr(), &raw mut out),
+                1
+            );
+            assert_eq!(out, 42.5);
+
+            // Receive Welcome + valid GameConfig.
+            let welcome = protocol::encode(&Control::Welcome(Welcome {
+                player_id: 1,
+                server_tick: 1,
+                tick_hz: 30,
+                map_name: "carriers".to_owned(),
+                map_hash: 0,
+                map_epoch: 1,
+            }));
+            let toml_text = r#"
+max_speed = 130.5
+enabled = true
+disabled = false
+label = "space"
+items = [1, 2]
+
+[assault.torpedo]
+max_ammo = 3
+"#;
+            let cfg_pkt = protocol::encode(&Control::GameConfig(toml_text.to_owned()));
+            assert_eq!(
+                ffi_push_packet(client, 0, welcome.as_ptr(), welcome.len() as u32),
+                1
+            );
+            assert_eq!(
+                ffi_push_packet(client, 0, cfg_pkt.as_ptr(), cfg_pkt.len() as u32),
+                1
+            );
+            popgun_client_poll(client, 0.016);
+
+            // Float, int -> f64, bool -> 1.0/0.0.
+            assert_eq!(
+                popgun_client_get_config_f64(client, key_speed.as_ptr(), &raw mut out),
+                0
+            );
+            assert_eq!(out, 130.5);
+            assert_eq!(
+                popgun_client_get_config_f64(client, key_int.as_ptr(), &raw mut out),
+                0
+            );
+            assert_eq!(out, 3.0);
+            assert_eq!(
+                popgun_client_get_config_f64(client, key_bool_t.as_ptr(), &raw mut out),
+                0
+            );
+            assert_eq!(out, 1.0);
+            assert_eq!(
+                popgun_client_get_config_f64(client, key_bool_f.as_ptr(), &raw mut out),
+                0
+            );
+            assert_eq!(out, 0.0);
+
+            // Missing key / non-table intermediate (2) and wrong types (3) leave *out untouched.
+            out = -99.25;
+            assert_eq!(
+                popgun_client_get_config_f64(client, key_missing.as_ptr(), &raw mut out),
+                2
+            );
+            assert_eq!(
+                popgun_client_get_config_f64(client, key_non_table.as_ptr(), &raw mut out),
+                2
+            );
+            assert_eq!(
+                popgun_client_get_config_f64(client, key_str.as_ptr(), &raw mut out),
+                3
+            );
+            assert_eq!(
+                popgun_client_get_config_f64(client, key_arr.as_ptr(), &raw mut out),
+                3
+            );
+            assert_eq!(
+                popgun_client_get_config_f64(client, key_tbl.as_ptr(), &raw mut out),
+                3
+            );
+            assert_eq!(out, -99.25);
+
+            // MapChange does NOT clear GameConfig.
+            let map_change = protocol::encode(&Control::MapChange {
+                map_name: "orbital".to_owned(),
+                map_hash: 0,
+                map_epoch: 2,
+                start_tick: 10,
+            });
+            assert_eq!(
+                ffi_push_packet(client, 0, map_change.as_ptr(), map_change.len() as u32),
+                1
+            );
+            popgun_client_poll(client, 0.016);
+            assert_eq!(
+                popgun_client_get_config_f64(client, key_int.as_ptr(), &raw mut out),
+                0
+            );
+            assert_eq!(out, 3.0);
+
+            // Invalid TOML clears config.
+            let bad_toml = protocol::encode(&Control::GameConfig("not = [valid".to_owned()));
+            assert_eq!(
+                ffi_push_packet(client, 0, bad_toml.as_ptr(), bad_toml.len() as u32),
+                1
+            );
+            popgun_client_poll(client, 0.016);
+            assert_eq!(
+                popgun_client_get_config_f64(client, key_speed.as_ptr(), &raw mut out),
+                1
+            );
+
+            // Re-populate, then oversize (> MAX_GAME_CONFIG_BYTES) clears config.
+            assert_eq!(
+                ffi_push_packet(client, 0, cfg_pkt.as_ptr(), cfg_pkt.len() as u32),
+                1
+            );
+            popgun_client_poll(client, 0.016);
+            assert_eq!(
+                popgun_client_get_config_f64(client, key_speed.as_ptr(), &raw mut out),
+                0
+            );
+            let mut big = String::from("a = 1\n# ");
+            big.push_str(&"x".repeat(protocol::MAX_GAME_CONFIG_BYTES));
+            assert!(big.len() > protocol::MAX_GAME_CONFIG_BYTES);
+            let big_pkt = protocol::encode(&Control::GameConfig(big));
+            assert_eq!(
+                ffi_push_packet(client, 0, big_pkt.as_ptr(), big_pkt.len() as u32),
+                1
+            );
+            popgun_client_poll(client, 0.016);
+            assert_eq!(
+                popgun_client_get_config_f64(client, key_speed.as_ptr(), &raw mut out),
+                1
+            );
+
+            // Re-populate, then Welcome clears config.
+            assert_eq!(
+                ffi_push_packet(client, 0, cfg_pkt.as_ptr(), cfg_pkt.len() as u32),
+                1
+            );
+            popgun_client_poll(client, 0.016);
+            assert_eq!(
+                popgun_client_get_config_f64(client, key_speed.as_ptr(), &raw mut out),
+                0
+            );
+            assert_eq!(
+                ffi_push_packet(client, 0, welcome.as_ptr(), welcome.len() as u32),
+                1
+            );
+            popgun_client_poll(client, 0.016);
+            assert_eq!(
+                popgun_client_get_config_f64(client, key_speed.as_ptr(), &raw mut out),
+                1
+            );
+
+            popgun_client_destroy(client);
+        }
+    }
+
+    #[cfg(feature = "genre-space")]
+    #[test]
+    fn pump_space_ammo_getter_updates_and_clears_on_welcome() {
+        unsafe {
+            let client = popgun_client_create();
+            assert_eq!(ffi_connect_pump(client), 1);
+            popgun_client_poll(client, 0.016);
+            let _ = pop_all_packets(client);
+
+            let mut missiles = 99u8;
+            let mut torpedoes = 88u8;
+            assert_eq!(
+                popgun_client_get_space_ammo(ptr::null(), &raw mut missiles, &raw mut torpedoes),
+                4
+            );
+            assert_eq!(
+                popgun_client_get_space_ammo(client, ptr::null_mut(), &raw mut torpedoes),
+                4
+            );
+            assert_eq!(
+                popgun_client_get_space_ammo(client, &raw mut missiles, ptr::null_mut()),
+                4
+            );
+            assert_eq!(
+                popgun_client_get_space_ammo(client, &raw mut missiles, &raw mut torpedoes),
+                1
+            );
+            assert_eq!((missiles, torpedoes), (99, 88));
+
+            let payload = rules_space::encode_ammo_payload(6, 2);
+            let ammo_pkt = protocol::encode(&Control::RulesData(payload));
+            assert_eq!(
+                ffi_push_packet(client, 0, ammo_pkt.as_ptr(), ammo_pkt.len() as u32),
+                1
+            );
+            popgun_client_poll(client, 0.016);
+            assert_eq!(
+                popgun_client_get_space_ammo(client, &raw mut missiles, &raw mut torpedoes),
+                0
+            );
+            assert_eq!((missiles, torpedoes), (6, 2));
+
+            let welcome = protocol::encode(&Control::Welcome(Welcome {
+                player_id: 1,
+                server_tick: 1,
+                tick_hz: 30,
+                map_name: "carriers".to_owned(),
+                map_hash: 0,
+                map_epoch: 1,
+            }));
+            assert_eq!(
+                ffi_push_packet(client, 0, welcome.as_ptr(), welcome.len() as u32),
+                1
+            );
+            popgun_client_poll(client, 0.016);
+            assert_eq!(
+                popgun_client_get_space_ammo(client, &raw mut missiles, &raw mut torpedoes),
+                1
+            );
 
             popgun_client_destroy(client);
         }

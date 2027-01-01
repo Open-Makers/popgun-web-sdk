@@ -1,6 +1,6 @@
 import * as THREE from "three";
 
-const EXPECTED_ABI_VERSION = 2;
+const EXPECTED_ABI_VERSION = 3;
 const ENTITY_STRIDE = 48;
 const NET_STATS_SIZE = 64;
 
@@ -91,6 +91,101 @@ async function instantiateWasm(url) {
   return instance.exports;
 }
 
+function parseVec3Array(raw) {
+  const m = raw.match(/^\[\s*([^,\]]+)\s*,\s*([^,\]]+)\s*,\s*([^,\]]+)\s*\]$/);
+  if (!m) return null;
+  const vals = [Number(m[1]), Number(m[2]), Number(m[3])];
+  return vals.every(Number.isFinite) ? vals : null;
+}
+
+// Tiny line-based parser for FPS .toml maps (half_extent + [[obstacles]] min/max).
+function parseFpsMapToml(text) {
+  let halfExtent = null;
+  const obstacles = [];
+  let current = null;
+
+  for (const rawLine of text.split(/\r?\n/)) {
+    const line = rawLine.replace(/#.*$/, "").trim();
+    if (!line) continue;
+    if (line === "[[obstacles]]") {
+      current = { min: null, max: null };
+      obstacles.push(current);
+      continue;
+    }
+    if (line.startsWith("[")) {
+      current = null;
+      continue;
+    }
+    const eq = line.indexOf("=");
+    if (eq === -1) continue;
+    const key = line.slice(0, eq).trim();
+    const val = line.slice(eq + 1).trim();
+    if (current) {
+      if (key === "min") current.min = parseVec3Array(val);
+      if (key === "max") current.max = parseVec3Array(val);
+    } else if (key === "half_extent") {
+      const n = Number(val);
+      if (Number.isFinite(n) && n > 0) halfExtent = n;
+    }
+  }
+
+  if (halfExtent === null) return null;
+  const validObstacles = obstacles.filter((o) => o.min && o.max);
+  return { halfExtent, obstacles: validObstacles };
+}
+
+function renderArenaGeometry(arenaGroup, floor, map) {
+  while (arenaGroup.children.length > 0) {
+    arenaGroup.remove(arenaGroup.children[0]);
+  }
+  const size = map.halfExtent * 2;
+  floor.geometry.dispose();
+  floor.geometry = new THREE.PlaneGeometry(size, size);
+
+  const grid = new THREE.GridHelper(
+    size,
+    Math.max(4, Math.round(size / 2)),
+    0x30435c,
+    0x1f2c3d,
+  );
+  grid.position.y = 0.01;
+  arenaGroup.add(grid);
+
+  const obstacleMat = new THREE.MeshStandardMaterial({
+    color: 0x334155,
+    roughness: 0.75,
+    metalness: 0.1,
+  });
+  const addBox = (min, max, mat) => {
+    const sx = max[0] - min[0];
+    const sy = max[1] - min[1];
+    const sz = max[2] - min[2];
+    const mesh = new THREE.Mesh(new THREE.BoxGeometry(sx, sy, sz), mat);
+    mesh.position.set(
+      (min[0] + max[0]) * 0.5,
+      (min[1] + max[1]) * 0.5,
+      (min[2] + max[2]) * 0.5,
+    );
+    arenaGroup.add(mesh);
+  };
+
+  for (const obs of map.obstacles) {
+    addBox(obs.min, obs.max, obstacleMat);
+  }
+
+  const h = map.halfExtent;
+  const wallMat = new THREE.MeshStandardMaterial({ color: 0x1e293b, roughness: 0.9 });
+  const wallSpecs = [
+    [[-h - 0.2, 0, -h], [-h + 0.2, 2.2, h]],
+    [[h - 0.2, 0, -h], [h + 0.2, 2.2, h]],
+    [[-h, 0, -h - 0.2], [h, 2.2, -h + 0.2]],
+    [[-h, 0, h - 0.2], [h, 2.2, h + 0.2]],
+  ];
+  for (const [min, max] of wallSpecs) {
+    addBox(min, max, wallMat);
+  }
+}
+
 function createScene(canvas) {
   const renderer = new THREE.WebGLRenderer({ canvas, antialias: true });
   renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
@@ -114,7 +209,6 @@ function createScene(canvas) {
   dirLight.position.set(18, 32, 14);
   scene.add(dirLight);
 
-  // Matches FpsMap::default_arena() in crates/rules-fps/src/lib.rs (half_extent = 40.0).
   const floor = new THREE.Mesh(
     new THREE.PlaneGeometry(80, 80),
     new THREE.MeshStandardMaterial({ color: 0x161f2c, roughness: 0.92 }),
@@ -122,51 +216,8 @@ function createScene(canvas) {
   floor.rotation.x = -Math.PI / 2;
   scene.add(floor);
 
-  const grid = new THREE.GridHelper(80, 40, 0x30435c, 0x1f2c3d);
-  grid.position.y = 0.01;
-  scene.add(grid);
-
-  const obstacleMat = new THREE.MeshStandardMaterial({
-    color: 0x334155,
-    roughness: 0.75,
-    metalness: 0.1,
-  });
-  const addAabbBox = (min, max) => {
-    const sx = max[0] - min[0];
-    const sy = max[1] - min[1];
-    const sz = max[2] - min[2];
-    const mesh = new THREE.Mesh(new THREE.BoxGeometry(sx, sy, sz), obstacleMat);
-    mesh.position.set(
-      (min[0] + max[0]) * 0.5,
-      (min[1] + max[1]) * 0.5,
-      (min[2] + max[2]) * 0.5,
-    );
-    scene.add(mesh);
-  };
-  // Center cover pillar & raised side platform from FpsMap::default_arena().
-  addAabbBox([-2.0, 0.0, -2.0], [2.0, 3.0, 2.0]);
-  addAabbBox([8.0, 0.0, -4.0], [14.0, 1.2, 4.0]);
-
-  // Low perimeter walls at +/-40m arena bounds.
-  const wallMat = new THREE.MeshStandardMaterial({ color: 0x1e293b, roughness: 0.9 });
-  const wallSpecs = [
-    [[-40.2, 0, -40], [-39.8, 2.2, 40]],
-    [[39.8, 0, -40], [40.2, 2.2, 40]],
-    [[-40, 0, -40.2], [40, 2.2, -39.8]],
-    [[-40, 0, 39.8], [40, 2.2, 40.2]],
-  ];
-  for (const [min, max] of wallSpecs) {
-    const sx = max[0] - min[0];
-    const sy = max[1] - min[1];
-    const sz = max[2] - min[2];
-    const wall = new THREE.Mesh(new THREE.BoxGeometry(sx, sy, sz), wallMat);
-    wall.position.set(
-      (min[0] + max[0]) * 0.5,
-      (min[1] + max[1]) * 0.5,
-      (min[2] + max[2]) * 0.5,
-    );
-    scene.add(wall);
-  }
+  const arenaGroup = new THREE.Group();
+  scene.add(arenaGroup);
 
   window.addEventListener("resize", () => {
     camera.aspect = window.innerWidth / window.innerHeight;
@@ -174,7 +225,7 @@ function createScene(canvas) {
     renderer.setSize(window.innerWidth, window.innerHeight);
   });
 
-  return { renderer, scene, camera };
+  return { renderer, scene, camera, arenaGroup, floor };
 }
 
 function makePlayerActor(isOwn, team) {
@@ -224,8 +275,9 @@ async function main() {
   const playerName =
     params.get("name") || `Web-${Math.floor(100 + Math.random() * 900)}`;
 
-  const { renderer, scene, camera } = createScene(ui.canvas);
+  const { renderer, scene, camera, arenaGroup, floor } = createScene(ui.canvas);
   const actors = new Map();
+  let mapLoadStarted = false;
 
   let yaw = 0;
   let pitch = 0;
@@ -662,6 +714,45 @@ async function main() {
       const statusMsg = readStatusString(wasm.popgun_client_get_status_text);
       void shutdownSession(true, statusMsg || "session ended");
       return null;
+    }
+
+    if (stats.connected && !mapLoadStarted) {
+      mapLoadStarted = true;
+      const mapUrl = wasm.popgun_client_get_map_file_url
+        ? readStatusString(wasm.popgun_client_get_map_file_url)
+        : "";
+      if (!mapUrl) {
+        showBanner("Map geometry unavailable (server did not announce a FastDL map URL).");
+      } else {
+        void (async () => {
+          try {
+            const resp = await fetch(mapUrl, { cache: "no-store" });
+            if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+            const bytes = new Uint8Array(await resp.arrayBuffer());
+            if (!client || closing) return;
+            if (wasm.popgun_client_verify_map_file) {
+              const ptr = wasm.popgun_alloc(bytes.byteLength, 1);
+              if (!ptr) throw new Error("popgun_alloc failed for map file");
+              try {
+                new Uint8Array(wasm.memory.buffer, ptr, bytes.byteLength).set(bytes);
+                if (wasm.popgun_client_verify_map_file(client, ptr, bytes.byteLength) !== 0) {
+                  throw new Error("map file SHA-256 verification failed");
+                }
+              } finally {
+                wasm.popgun_free(ptr, bytes.byteLength, 1);
+              }
+            }
+            const parsed = parseFpsMapToml(decoder.decode(bytes));
+            if (!parsed) {
+              showBanner(`Map geometry unavailable for non-TOML map (${mapUrl}).`);
+              return;
+            }
+            renderArenaGeometry(arenaGroup, floor, parsed);
+          } catch (err) {
+            showBanner(`Map geometry unavailable (${err.message}).`);
+          }
+        })();
+      }
     }
     return stats;
   };
